@@ -56,6 +56,7 @@ type fakeNodes struct {
 	hang      map[string]bool                         // nodes that stall: read, never answer
 	delay     map[string]time.Duration                // nodes that answer each command late
 	failPing  bool                                    // answer PING with an error
+	jsonDoc   string                                  // JSON.GET's reply: "" a 3-field document, "nil" a missing key
 	allAt     []string                                // every command received, as addr + " " + lowercased name
 	down      map[string]bool                         // nodes that refuse connections
 	listeners map[string]net.Listener
@@ -145,7 +146,7 @@ func (n *fakeNodes) nextFlush() int {
 
 // recorded are the commands an insert sends; the client's own (HELLO,
 // CLIENT, COMMAND, ...) aren't recorded.
-var recorded = map[string]bool{"hset": true, "set": true, "json.set": true}
+var recorded = map[string]bool{"hset": true, "set": true, "json.set": true, "json.get": true}
 
 // readsDeletes are the other data commands the fake nodes answer (and can
 // drop), unrecorded.
@@ -198,6 +199,16 @@ func (n *fakeNodes) reply(addr string, args []string, flush int) string {
 	}
 	if name == "hset" {
 		return fmt.Sprintf(":%d\r\n", (len(args)-2)/2)
+	}
+	if name == "json.get" {
+		doc := n.jsonDoc
+		if doc == "" {
+			doc = `{"field0":"a","field1":"b","field2":"c"}`
+		}
+		if doc == "nil" {
+			return "$-1\r\n"
+		}
+		return fmt.Sprintf("$%d\r\n%s\r\n", len(doc), doc)
 	}
 	return "+OK\r\n"
 }

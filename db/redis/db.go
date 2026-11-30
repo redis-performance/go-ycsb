@@ -26,6 +26,16 @@ const STRING_DATATYPE string = "string"
 const JSON_DATATYPE string = "json"
 const JSON_SET string = "JSON.SET"
 const JSON_GET string = "JSON.GET"
+
+// redis.jsonmode, for redis.datatype=json: how a record maps to commands.
+// "field" (default, as before): one JSON.SET/JSON.GET per field in a
+// MULTI/EXEC. "document": a record is one JSON object, written with one
+// JSON.SET key $ <object> and read with one JSON.GET key, the way a hash
+// record is one HSET and one HGETALL.
+const (
+	JSON_MODE_FIELD    string = "field"
+	JSON_MODE_DOCUMENT string = "document"
+)
 const HSET string = "HSET"
 const HMGET string = "HMGET"
 
@@ -47,6 +57,9 @@ type redis struct {
 	mode       string
 	datatype   string
 	fieldcount int64
+	// jsonDoc: with the json datatype, a whole record is one JSON document
+	// written and read by one command (redis.jsonmode=document)
+	jsonDoc bool
 	// endpoints: requests are timed per endpoint (measurement.prometheus_endpoints)
 	endpoints     bool
 	stopEndpoints chan struct{} // ends the CLUSTER NODES refresh
@@ -232,6 +245,18 @@ func (r *redis) Read(ctx context.Context, table string, key string, fields []str
 	data = make(map[string][]byte, len(fields))
 	switch r.datatype {
 	case JSON_DATATYPE:
+		if r.wholeDocumentRead(fields) {
+			// whole-document read, as HGETALL is for a hash: one command
+			var doc map[string]string
+			doc, err = r.readDocument(ctx, getKeyName(table, key))
+			if err != nil {
+				return
+			}
+			for fieldName, value := range doc {
+				data[fieldName] = []byte(value)
+			}
+			return
+		}
 		cmds := make([]*goredis.Cmd, len(fields))
 		// TxPipeline (MULTI/EXEC), not Pipeline: every command below targets
 		// the same single key, so this is a valid single-slot transaction
@@ -324,6 +349,15 @@ func (r *redis) Update(ctx context.Context, table string, key string, values map
 	err = nil
 	switch r.datatype {
 	case JSON_DATATYPE:
+		if r.wholeDocumentUpdate(values) {
+			// every field is written: replace the document with one command,
+			// as a full HSET does for a hash
+			var doc string
+			if doc, err = encodeDocument(values); err != nil {
+				return
+			}
+			return r.client.Do(ctx, JSON_SET, getKeyName(table, key), "$", doc).Err()
+		}
 		cmds := make([]*goredis.Cmd, 0, len(values))
 		// TxPipeline: see the matching comment in Read - all commands target
 		// the same key, so MULTI/EXEC keeps the whole-row write atomic
@@ -390,6 +424,69 @@ func mergeEncodedJsonWithMap(stringReply string, values map[string][]byte) (err 
 	return
 }
 
+// parseJSONMode says whether redis.jsonmode asks for whole documents; only the
+// json datatype has modes.
+func parseJSONMode(datatype, mode string) (bool, error) {
+	switch mode {
+	case JSON_MODE_FIELD:
+		return false, nil
+	case JSON_MODE_DOCUMENT:
+		if datatype != JSON_DATATYPE {
+			return false, fmt.Errorf("%s=%s needs %s=%s, got %q", redisJSONMode, JSON_MODE_DOCUMENT, redisDatatype, JSON_DATATYPE, datatype)
+		}
+		return true, nil
+	}
+	return false, fmt.Errorf("unknown %s %q: expected %q or %q", redisJSONMode, mode, JSON_MODE_FIELD, JSON_MODE_DOCUMENT)
+}
+
+// wholeDocumentRead: a read of the whole record (no field list, or every field,
+// as HGETALL is chosen for a hash) is one JSON.GET in document mode; a subset
+// of the fields keeps the per-field commands.
+func (r *redis) wholeDocumentRead(fields []string) bool {
+	return r.jsonDoc && (len(fields) == 0 || int64(len(fields)) == r.fieldcount)
+}
+
+// wholeDocumentUpdate: an update of every field replaces the document with one
+// JSON.SET (as a full HSET does); a partial update keeps one JSON.SET per
+// field, so the fields it does not name are left alone.
+func (r *redis) wholeDocumentUpdate(values map[string][]byte) bool {
+	return r.jsonDoc && int64(len(values)) == r.fieldcount
+}
+
+// encodeDocument is a record as one JSON object of string values (the very
+// values a hash holds, not their base64 as marshalling []byte would give).
+func encodeDocument(values map[string][]byte) (string, error) {
+	doc := make(map[string]string, len(values))
+	for fieldName, value := range values {
+		doc[fieldName] = string(value)
+	}
+	data, err := json.Marshal(doc)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// readDocument reads a whole record with one JSON.GET (the document is the
+// root, no path). A missing key is an error, as it is for HGETALL.
+func (r *redis) readDocument(ctx context.Context, key string) (map[string]string, error) {
+	reply, err := r.client.Do(ctx, JSON_GET, key).Text()
+	if err != nil {
+		if err == goredis.Nil {
+			return nil, fmt.Errorf("redis: no such key %q", key)
+		}
+		return nil, err
+	}
+	var doc map[string]string
+	if err := json.Unmarshal([]byte(reply), &doc); err != nil {
+		return nil, fmt.Errorf("redis: JSON.GET %q: not an object of string fields: %w", key, err)
+	}
+	if len(doc) == 0 {
+		return nil, fmt.Errorf("redis: no such key %q", key)
+	}
+	return doc, nil
+}
+
 func jsonEscape(bytes []byte) string {
 	return fmt.Sprintf("\"%s\"", string(bytes))
 }
@@ -414,6 +511,13 @@ type cmdable interface {
 func (r *redis) insert(ctx context.Context, c cmdable, table string, key string, values map[string][]byte) (goredis.Cmder, error) {
 	switch r.datatype {
 	case JSON_DATATYPE:
+		if r.jsonDoc {
+			doc, err := encodeDocument(values)
+			if err != nil {
+				return nil, err
+			}
+			return c.Do(ctx, JSON_SET, getKeyName(table, key), "$", doc), nil
+		}
 		data, err := json.Marshal(values)
 		if err != nil {
 			return nil, err
@@ -635,6 +739,16 @@ func (r redisCreator) Create(p *properties.Properties) (ycsb.DB, error) {
 	rds.mode = mode
 	rds.datatype = p.GetString(redisDatatype, redisDatatypeDefault)
 	fmt.Println(fmt.Sprintf("Using the redis datatype: %s", rds.datatype))
+	jsonMode := p.GetString(redisJSONMode, redisJSONModeDefault)
+	jsonDoc, err := parseJSONMode(rds.datatype, jsonMode)
+	if err != nil {
+		rds.client.Close()
+		return nil, err
+	}
+	rds.jsonDoc = jsonDoc
+	if rds.datatype == JSON_DATATYPE {
+		fmt.Println(fmt.Sprintf("Using the redis json mode: %s", jsonMode))
+	}
 	rds.fieldcount = p.GetInt64(prop.FieldCount, prop.FieldCountDefault)
 
 	return rds, nil
@@ -645,6 +759,8 @@ const (
 	redisModeDefault           = "single"
 	redisDatatype              = "redis.datatype"
 	redisDatatypeDefault       = "hash"
+	redisJSONMode              = "redis.jsonmode"
+	redisJSONModeDefault       = JSON_MODE_FIELD
 	redisNetwork               = "redis.network"
 	redisNetworkDefault        = "tcp"
 	redisAddr                  = "redis.addr"
