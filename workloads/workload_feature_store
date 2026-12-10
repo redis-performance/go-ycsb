@@ -111,3 +111,5 @@ requestdistribution=zipfian
 # Redis-specific: entity-major hash storage (the layout this workload
 # models). Ignored by other databases.
 redis.datatype=hash
+# also record READ_WIRE (and READ_DECODE in JSON document mode) beside READ: places a latency gap before or after the reply arrives
+redis.splittimings=true

@@ -27,6 +27,12 @@ const JSON_DATATYPE string = "json"
 const JSON_SET string = "JSON.SET"
 const JSON_GET string = "JSON.GET"
 
+// extra measurement series of redis.splittimings
+const (
+	opReadWire   = "READ_WIRE"
+	opReadDecode = "READ_DECODE"
+)
+
 // redis.jsonmode, for redis.datatype=json: how a record maps to commands.
 // "field" (default, as before): one JSON.SET/JSON.GET per field in a
 // MULTI/EXEC. "document": a record is one JSON object, written with one
@@ -60,6 +66,13 @@ type redis struct {
 	// jsonDoc: with the json datatype, a whole record is one JSON document
 	// written and read by one command (redis.jsonmode=document)
 	jsonDoc bool
+
+	// splitTimings (redis.splittimings=true, default false): whole-record reads
+	// also record two extra series, READ_WIRE (HGETALL, or JSON.GET until its
+	// reply is in memory) and READ_DECODE (json.Unmarshal of the JSON.GET reply,
+	// JSON document mode only), so a latency gap between a hash and a JSON read
+	// can be placed before or after the reply arrives. READ itself is unchanged.
+	splitTimings bool
 	// endpoints: requests are timed per endpoint (measurement.prometheus_endpoints)
 	endpoints     bool
 	stopEndpoints chan struct{} // ends the CLUSTER NODES refresh
@@ -284,7 +297,12 @@ func (r *redis) Read(ctx context.Context, table string, key string, fields []str
 		// how a feature-store style entity-major hash is served in production
 		// and lets Redis walk the hash directly instead of parsing a field list.
 		if len(fields) == 0 || int64(len(fields)) == r.fieldcount {
+			t0 := time.Now()
 			mapReply, errI := r.client.HGetAll(ctx, getKeyName(table, key)).Result()
+			if r.splitTimings && errI == nil {
+				// the whole HGETALL: round trip and go-redis' parse into a map
+				measurement.Measure(opReadWire, t0, time.Since(t0))
+			}
 			if errI != nil {
 				err = errI
 				return
@@ -470,6 +488,7 @@ func encodeDocument(values map[string][]byte) (string, error) {
 // readDocument reads a whole record with one JSON.GET (the document is the
 // root, no path). A missing key is an error, as it is for HGETALL.
 func (r *redis) readDocument(ctx context.Context, key string) (map[string]string, error) {
+	t0 := time.Now()
 	reply, err := r.client.Do(ctx, JSON_GET, key).Text()
 	if err != nil {
 		if err == goredis.Nil {
@@ -477,7 +496,16 @@ func (r *redis) readDocument(ctx context.Context, key string) (map[string]string
 		}
 		return nil, err
 	}
+	var t1 time.Time
+	if r.splitTimings {
+		// round trip until the reply bytes are in a string, before decoding them
+		t1 = time.Now()
+		measurement.Measure(opReadWire, t0, t1.Sub(t0))
+	}
 	var doc map[string]string
+	if r.splitTimings {
+		defer func() { measurement.Measure(opReadDecode, t1, time.Since(t1)) }()
+	}
 	if err := json.Unmarshal([]byte(reply), &doc); err != nil {
 		return nil, fmt.Errorf("redis: JSON.GET %q: not an object of string fields: %w", key, err)
 	}
@@ -746,6 +774,7 @@ func (r redisCreator) Create(p *properties.Properties) (ycsb.DB, error) {
 		return nil, err
 	}
 	rds.jsonDoc = jsonDoc
+	rds.splitTimings = p.GetBool(redisSplitTimings, false)
 	if rds.datatype == JSON_DATATYPE {
 		fmt.Println(fmt.Sprintf("Using the redis json mode: %s", jsonMode))
 	}
@@ -760,6 +789,7 @@ const (
 	redisDatatype              = "redis.datatype"
 	redisDatatypeDefault       = "hash"
 	redisJSONMode              = "redis.jsonmode"
+	redisSplitTimings          = "redis.splittimings"
 	redisJSONModeDefault       = JSON_MODE_FIELD
 	redisNetwork               = "redis.network"
 	redisNetworkDefault        = "tcp"
