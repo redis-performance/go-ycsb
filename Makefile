@@ -56,8 +56,13 @@ test-integration-feature-store:
 # equal DBSIZE after the load, the run must report no errors, and no COMMAND
 # or CLIENT MAINT_NOTIFICATIONS may reach the nodes. Same target locally and
 # in CI.
+.PHONY: test-integration-redis test-integration-redis-tls-groups
 test-integration-redis:
 	./test/integration/redis.sh
+	$(MAKE) test-integration-redis-tls-groups
+
+test-integration-redis-tls-groups:
+	./test/integration/redis_tls_groups.sh
 
 # Runs go-ycsb against a dockerized Redis and stops it with SIGINT, twice back
 # to back and via timeout -s INT, checking every run ends with its final summary.

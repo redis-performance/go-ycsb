@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"fmt"
 	"math/rand"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -59,6 +60,7 @@ type redisClient interface {
 }
 
 type redis struct {
+	tlsStats   *handshakeStats
 	client     redisClient
 	mode       string
 	datatype   string
@@ -83,6 +85,7 @@ type redis struct {
 }
 
 func (r *redis) Close() error {
+	defer r.tlsStats.report(os.Stdout)
 	r.mu.Lock()
 	if r.stopEndpoints != nil {
 		close(r.stopEndpoints)
@@ -705,15 +708,27 @@ func started(ctx context.Context) (context.Context, error) {
 
 type redisCreator struct{}
 
-func (r redisCreator) Create(p *properties.Properties) (ycsb.DB, error) {
+func (r redisCreator) Create(p *properties.Properties) (db ycsb.DB, createErr error) {
 	rds := &redis{endpoints: measurement.EndpointsEnabled()}
 
+	defer func() {
+		if createErr != nil {
+			rds.tlsStats.report(os.Stdout)
+		}
+	}()
 	mode := p.GetString(redisMode, redisModeDefault)
 	switch mode {
 	case "cluster":
 		clusterOpts, err := getOptionsCluster(p)
 		if err != nil {
 			return nil, err
+		}
+		if clusterOpts.TLSConfig != nil {
+			rds.tlsStats, err = newHandshakeStats(p)
+			if err != nil {
+				return nil, err
+			}
+			clusterOpts.Dialer = rds.tlsStats.dialer(clusterOpts.TLSConfig, clusterOpts.DialTimeout)
 		}
 		// on an error newClusterClient has closed its client already
 		clusterClient, err := newClusterClient(context.Background(), clusterOpts)
@@ -742,6 +757,13 @@ func (r redisCreator) Create(p *properties.Properties) (ycsb.DB, error) {
 		singleOpts, err := getOptionsSingle(p)
 		if err != nil {
 			return nil, err
+		}
+		if singleOpts.TLSConfig != nil {
+			rds.tlsStats, err = newHandshakeStats(p)
+			if err != nil {
+				return nil, err
+			}
+			singleOpts.Dialer = rds.tlsStats.dialer(singleOpts.TLSConfig, singleOpts.DialTimeout)
 		}
 		singleEndpointClient := goredis.NewClient(singleOpts)
 		if rds.endpoints {
@@ -906,7 +928,7 @@ func parseTLS(p *properties.Properties) (*tls.Config, error) {
 		return nil, r.err
 	}
 
-	if caPath == "" && certPath == "" && keyPath == "" {
+	if caPath == "" && certPath == "" && keyPath == "" && !hasBenchmarkTLS(p) {
 		return nil, nil
 	}
 	if (certPath != "") != (keyPath != "") {
@@ -916,7 +938,7 @@ func parseTLS(p *properties.Properties) (*tls.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("invalid redis TLS configuration: %w", err)
 	}
-	return config, nil
+	return configureBenchmarkTLS(p, config)
 }
 
 // getDuration reads a duration property: a Go duration ("30s", "500ms") or,
