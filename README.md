@@ -627,6 +627,40 @@ Notes:
 |redis.routing_policies|false|Cluster mode: go-redis's command routing policies, which look up `COMMAND` information for every command sent on its own. Without them, go-redis v9.22.0 sends a keyless command (`PING`, `DBSIZE`, ...) to any node, replicas included, where v9.8.0 sent it to the master of a "random" slot (its random source had a fixed seed, so nearly always the same master); go-ycsb's own startup check pings a random master. No effect in single mode (a notice says so when it is set to true)|
 |redis.cluster_state_reload_interval|10s|Cluster mode: how often the slot map is reloaded (`CLUSTER SLOTS`) without a `MOVED` asking for it (go-redis v9.22.0's default is 60s)|
 
+#### Compare classical and hybrid TLS on an existing Redis deployment
+
+Use two equivalent TLS endpoints serving the same preloaded YCSB dataset. For example, on a Redis build with `tls-groups` and an OpenSSL library that supports ML-KEM, configure both endpoints with `tls-protocols "TLSv1.3"` and `tls-ciphersuites TLS_AES_128_GCM_SHA256`. Set `tls-groups X25519` on the classical endpoint and `tls-groups X25519MLKEM768` on the hybrid endpoint. Use the same verified certificate type and workload. The hybrid group changes the key exchange. Certificate authentication stays the same.
+
+This Bash example runs the read-only workload against each existing endpoint, first with persistent connections and then with pool churn. Set the addresses and CA path for your deployment. For Redis Cluster, set `mode=cluster` and supply a reachable seed for each cluster. Every advertised shard address must match its certificate.
+
+```bash
+classical=classical.example.com:6380
+hybrid=hybrid.example.com:6380
+ca=/path/to/redis-ca.pem
+mode=single
+for group in X25519 X25519MLKEM768; do
+  addr=$classical
+  if [[ $group == X25519MLKEM768 ]]; then addr=$hybrid; fi
+  for age in -1 1s; do
+    ./bin/go-ycsb run redis -P workloads/workloadc -p operationcount=100000 \
+      -p threadcount=8 -p redis.mode="$mode" -p redis.addr="$addr" \
+      -p redis.tls_ca="$ca" -p redis.tls_groups="$group" \
+      -p redis.tls_min_version=TLSv1.3 -p redis.tls_max_version=TLSv1.3 \
+      -p redis.tls_expected_suite=TLS_AES_128_GCM_SHA256 \
+      -p redis.max_conn_age="$age" -p redis.tls_percentiles=50,99,99.9,99.99 \
+      | tee "ycsb-$mode-$group-$age.log"
+  done
+done
+```
+
+A strict group or expected suite implies exact TLS 1.3. The client offers a single group, validates the negotiated cipher suite, and rejects verification bypass. Set the group to the opposite of the server's as a negative control. For ordinary TLS the version bounds can independently be `TLSv1.2` or `TLSv1.3`. Supplying a TLS benchmark property activates TLS with system roots unless `redis.tls_ca` supplies a private CA. Session caching is off by default. Use `redis.tls_session_reuse=true` for a separate experiment and check the actual resumed count.
+
+Every TLS run prints a final `Redis TLS handshakes:` JSON line. It counts completed physical handshakes, including pool refill, and gives the observed protocol/group/suite, full and resumed counts, TCP and TLS failure counts, and post-handshake suite mismatches. Redis AUTH, HELLO and command errors occur after the handshake. The latency timer excludes TCP connect and Redis commands. Results include the observation count, exact maximum in microseconds, and configured HDR percentiles for the run and for each nonempty one-second completion interval. A tail percentile is `null` until there is at least one observation in its tail (1,000 for p99.9 or 10,000 for p99.99). Cluster pools are per node: three active primaries with eight connections each can contribute 24 initial handshakes, plus replacements. Use the actual per-endpoint counts; go-redis does not identify a replacement's predecessor.
+
+Run the containerized integration matrix with `make test-integration-redis-tls-groups`. To use local binaries instead, put TLS-enabled `redis-server` and `redis-cli` with `tls-groups` support, and a hybrid-capable OpenSSL CLI, on PATH and run `python3 test/integration/redis_tls_groups.py`. The test creates temporary certificates and disposable standalone and three-primary servers on loopback.
+
+#### Redis client compatibility
+
 go-ycsb used go-redis v9.8.0 before v9.22.0; the last eight properties (and the meaning of an explicit 0 for the backoffs and `redis.read_timeout`, and of `redis.read_timeout=-1` in cluster mode) keep the client's wire and resource behaviour by default what it was with v9.8.0 (no `CLIENT MAINT_NOTIFICATIONS`, no `COMMAND` lookups, 4 KiB buffers, one dial attempt, the slot map reloaded every 10 s), so that runs compare across go-ycsb builds, and make go-redis's newer behaviour opt-in. One difference can't be configured back exactly: go-redis tops `redis.min_idle_conns` up in the background after handing out an idle connection and after removing one (both versions), and v9.22.0 also on every miss of a node's pool (a caller finding no idle connection). With go-ycsb's default `redis.min_idle_conns` (`redis.pool_size`, i.e. `threadcount`) a node that is down then sees more background dials. Their effect depends on the load and on the outage, and can go either way: on 17 local masters, one crashed (port closed) for 10 s under an unthrottled load, 800 threads, one record at a time, v9.8.0 counted 16,237 failed records (p99 0.43 s each) and v9.22.0 14,426 (p99 0.55 s); one stalled for 15 s, both failed one record per thread, after 12.1 s. Other setups have shown larger differences (several times the error latency, more or fewer failed records with 800 threads, batched stalls failing 1.3 to 1.7 times the records of `redis.min_idle_conns=0`), which `redis.min_idle_conns=0` brings back to v9.8.0's numbers, at the cost of no connections dialed ahead when the client starts (some 13,600 connections in steady state at 800 threads on 17 masters, about a third without). So error counts and latencies during outages may not compare exactly with go-ycsb builds on go-redis v9.8.0; steady-state behaviour does.
 
 Other differences from go-redis v9.8.0 that no property changes:
