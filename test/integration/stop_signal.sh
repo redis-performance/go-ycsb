@@ -118,7 +118,7 @@ done
 echo "==> a run bounded by timeout -s INT ends with the final summary"
 for try in $(seq 1 "$TRIES"); do
   rc=0
-  timeout -k "$RUN_LIMIT" -s INT 3 "$WORK/go-ycsb" run redis "${common[@]}" -p operationcount=1000000000 -p threadcount=8 >"$WORK/timeout.log" 2>&1 || rc=$?
+  timeout --foreground -k "$RUN_LIMIT" -s INT 3 "$WORK/go-ycsb" run redis "${common[@]}" -p operationcount=1000000000 -p threadcount=8 >"$WORK/timeout.log" 2>&1 || rc=$?
   if [ "$rc" = 137 ]; then
     echo "FAIL: a run stopped by timeout -s INT: hung: timeout killed go-ycsb ${RUN_LIMIT} s after the SIGINT (try $try)"
     cat "$WORK/timeout.log"

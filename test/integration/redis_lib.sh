@@ -7,6 +7,8 @@
 # redis_start_single and/or redis_start_cluster, and redis_cleanup on exit.
 
 REDIS_CONTAINERS=()
+REDIS_CLUSTER_NETWORK=
+REDIS_CLUSTER_BUS_ARGS=
 
 # redis_require_tools: docker, and python3 (free_ports, the callers' own
 # checks). Without them a local run skips; in CI ($CI set) it fails, so that a
@@ -30,6 +32,9 @@ redis_require_tools() {
 redis_cleanup() {
   if [ ${#REDIS_CONTAINERS[@]} -gt 0 ]; then
     docker rm -f "${REDIS_CONTAINERS[@]}" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$REDIS_CLUSTER_NETWORK" ]; then
+    docker network rm "$REDIS_CLUSTER_NETWORK" >/dev/null 2>&1 || true
   fi
 }
 
@@ -56,6 +61,10 @@ redis_start_single() {
   REDIS_CONTAINERS+=("$name")
   SINGLE_PORT=$(docker port "$name" 6379/tcp | head -n 1 | sed 's/.*://')
   wait_for "single redis" docker exec "$name" redis-cli ping
+  # The same image supplies the cluster nodes. Older releases do not recognize this option.
+  if docker exec "$name" redis-cli --raw CONFIG GET cluster-bus-port-protected-mode | grep -qx cluster-bus-port-protected-mode; then
+    REDIS_CLUSTER_BUS_ARGS="--cluster-bus-port-protected-mode no"
+  fi
 }
 
 # free_ports <n>: n free TCP ports on 127.0.0.1 (needs python3).
@@ -78,13 +87,16 @@ print(" ".join(str(s.getsockname()[1]) for s in ss))' "$1"
 redis_start_cluster() {
   local name=$1 masters=$2 replicas=$3
   local n=$((masters * (replicas + 1))) started=0
+  # The plaintext bus is private to the fixture. Publish only client ports on loopback.
+  docker network create "$name-net" >/dev/null
+  REDIS_CLUSTER_NETWORK="$name-net"
   for _ in 1 2 3; do
     CLUSTER_PORTS=$(free_ports "$n")
     local publish=()
     for p in $CLUSTER_PORTS; do publish+=(-p "127.0.0.1:$p:$p"); done
     echo "==> starting $REDIS_IMAGE (cluster $name, nodes on $CLUSTER_PORTS)"
     # shellcheck disable=SC2016 # expanded by the container's sh
-    if docker run -d --rm --name "$name" "${publish[@]}" -e PORTS="$CLUSTER_PORTS" "$REDIS_IMAGE" sh -c '
+    if docker run -d --rm --name "$name" --network "$REDIS_CLUSTER_NETWORK" -e BUS_ARGS="$REDIS_CLUSTER_BUS_ARGS" "${publish[@]}" -e PORTS="$CLUSTER_PORTS" "$REDIS_IMAGE" sh -c '
         # the image loads its bundled modules only for its own redis-server
         json=/usr/local/lib/redis/modules/rejson.so
         load=; [ -f $json ] && load="--loadmodule $json"
@@ -92,7 +104,7 @@ redis_start_cluster() {
         for p in $PORTS; do
           i=$((i + 1))
           mkdir -p /data/$p
-          redis-server --port $p --cluster-enabled yes --cluster-port $((20000 + i)) \
+          redis-server --port $p $BUS_ARGS --cluster-enabled yes --cluster-port $((20000 + i)) \
             --cluster-config-file nodes.conf --cluster-announce-ip 127.0.0.1 \
             --protected-mode no --save "" --appendonly no --dir /data/$p --daemonize yes $load
         done

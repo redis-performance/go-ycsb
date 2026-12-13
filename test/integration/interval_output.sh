@@ -84,7 +84,7 @@ echo "==> run with a 1s interval, SIGINT after ${RUN_SECONDS}s"
 THREADS=16
 rc=0
 LAUNCH=$(date +%s.%N) # the checker needs it to tell where ts is taken
-timeout -k 30 -s INT "$RUN_SECONDS" "$WORK/go-ycsb" run redis "${common[@]}" -p operationcount=1000000000 -p threadcount="$THREADS" \
+timeout --foreground -k 30 -s INT "$RUN_SECONDS" "$WORK/go-ycsb" run redis "${common[@]}" -p operationcount=1000000000 -p threadcount="$THREADS" \
   -p measurement.interval=1s -p measurement.interval_output_file="$WORK/intervals.jsonl" >"$WORK/run.log" 2>&1 || rc=$?
 if [ "$rc" != 124 ]; then
   echo "FAIL: expected the run to be stopped by timeout (rc 124), got rc $rc"
