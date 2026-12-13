@@ -63,8 +63,10 @@ def main(metrics_path, log_path, mode, endpoints, masters=""):
     with open(log_path) as f:
         log = f.read()
     final = log[log.rindex("Run finished"):]
+    # Split timings describe parts of an existing READ, each with its own latency series.
+    timing_series = {"TOTAL", "READ_WIRE", "READ_DECODE"}
     summary = {op: int(n) for op, n in ROW.findall(final)
-               if op != "TOTAL" and not op.endswith("_ERROR")}
+               if op not in timing_series and not op.endswith("_ERROR")}
     if not summary:
         fail("no operations in the final summary")
 
